@@ -113,6 +113,8 @@ docker compose up -d
 
 This starts AutoShorts and a local LLM (Ollama) side by side, and downloads the model in the background on the first run. Put video files in `imports/` to add them as `/imports/<file>`. With an NVIDIA GPU, uncomment the `deploy` block in `docker-compose.yml`.
 
+The dashboard also accepts MP4, MOV, MKV, and WEBM uploads. Uploaded videos are stored in the persistent `autoshorts-data` volume. The upload limit defaults to 2 GB; set `AUTOSHORTS_MAX_UPLOAD_SIZE_MB` in a `.env` file beside `docker-compose.yml` to change it.
+
 **macOS / Linux (native)**
 
 ```bash

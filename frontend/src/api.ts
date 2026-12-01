@@ -38,6 +38,37 @@ export const api = {
     fd.append("file", file);
     return request<T>("POST", p, fd, true);
   },
+  uploadWithProgress: <T>(p: string, file: File, fields: Record<string, string>,
+    onProgress: (progress: number) => void): Promise<T> => {
+    const fd = new FormData();
+    fd.append("file", file);
+    for (const [name, value] of Object.entries(fields)) fd.append(name, value);
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `/api${p}`);
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
+      };
+      xhr.onerror = () => reject(new ApiError(0, "Upload failed because the server could not be reached."));
+      xhr.onabort = () => reject(new ApiError(0, "Upload was canceled."));
+      xhr.onload = () => {
+        let response: unknown;
+        try {
+          response = JSON.parse(xhr.responseText);
+        } catch {
+          response = undefined;
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          const detail = response && typeof response === "object" && "detail" in response
+            ? (response as { detail: unknown }).detail : xhr.statusText;
+          reject(new ApiError(xhr.status, typeof detail === "string" ? detail : JSON.stringify(detail)));
+          return;
+        }
+        resolve(response as T);
+      };
+      xhr.send(fd);
+    });
+  },
 };
 
 // ---------------------------------------------------------------- types

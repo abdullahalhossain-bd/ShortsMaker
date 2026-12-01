@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import shutil
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlmodel import Session, col, select
@@ -305,6 +307,25 @@ def _quick_meta(url: str) -> dict:
 
 
 MEDIA_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mp3", ".m4a", ".wav", ".aac", ".flac", ".ogg"}
+UPLOAD_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm"}
+UPLOAD_CHUNK_SIZE = 1024 * 1024
+
+
+def _max_upload_size_bytes() -> int:
+    try:
+        size_mb = int(os.environ.get("AUTOSHORTS_MAX_UPLOAD_SIZE_MB", "2048"))
+    except ValueError as exc:
+        raise RuntimeError("AUTOSHORTS_MAX_UPLOAD_SIZE_MB must be a positive integer") from exc
+    if size_mb < 1:
+        raise RuntimeError("AUTOSHORTS_MAX_UPLOAD_SIZE_MB must be a positive integer")
+    return size_mb * 1024 * 1024
+
+
+def _safe_upload_name(filename: str | None, extension: str) -> str:
+    name = Path(filename or "").name
+    stem = Path(name).stem
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")[:100] or "video"
+    return f"{safe_stem}{extension}"
 
 
 def _check_local_media(path: Path) -> None:
@@ -322,18 +343,24 @@ def _check_local_media(path: Path) -> None:
 @router.post("/quick")
 def quick_add(body: QuickIn, s: Session = Depends(get_session)):
     """Paste a video link: register its rights, then find, edit (and optionally post) the best clips."""
+    return _queue_quick_video(body, s)
+
+
+def _queue_quick_video(body: QuickIn, s: Session, *, uploaded_path: Path | None = None,
+                       uploaded_probe=None, uploaded_title: str = "") -> dict:
     url = body.url.strip()
-    if not url:
+    if not url and uploaded_path is None:
         raise HTTPException(400, "Paste a video link")
     if not body.attest:
         raise HTTPException(400, "Confirm that you own this video or have permission to clip it")
     if body.rights_type not in RIGHTS_TYPES:
         raise HTTPException(400, "Unknown rights type")
-    local = Path(url).expanduser()
-    is_file = local.exists()
-    if is_file:
+    local = uploaded_path or Path(url).expanduser()
+    is_file = uploaded_path is not None or local.exists()
+    if is_file and uploaded_path is None:
         _check_local_media(local)
-    existing = s.exec(select(Video).where(Video.url == (str(local) if is_file else url),
+    video_url = str(local) if is_file else url
+    existing = s.exec(select(Video).where(Video.url == video_url,
                                           col(Video.status).notin_(("deleted", "canceled", "failed")))).first()
     if existing:
         if existing.status in ("discovered", "skipped"):
@@ -345,8 +372,8 @@ def quick_add(body: QuickIn, s: Session = Depends(get_session)):
     meta = {} if is_file else _quick_meta(url)
     proof_notes = body.proof_notes or f"Rights confirmed by the account owner in the dashboard on {utcnow():%Y-%m-%d}"
     kind = "direct_url" if is_file else ("youtube_video" if ("youtube.com" in url or "youtu.be" in url) else "direct_url")
-    name = meta.get("channel") or meta.get("title") or local.stem or url
-    src = save(Source(name=name[:120], kind=kind, url=str(local) if is_file else url, rights_type=body.rights_type,
+    name = meta.get("channel") or meta.get("title") or uploaded_title or (local.stem if is_file else url)
+    src = save(Source(name=name[:120], kind=kind, url=video_url, rights_type=body.rights_type,
                       proof_kind="campaign_link" if body.rights_type == "clipping_campaign" else "other",
                       proof_url=body.proof_url, proof_notes=proof_notes, allowed_platforms=body.platforms,
                       credit_text=body.credit_text or (meta.get("channel") or ""), credit_link=body.credit_link,
@@ -354,13 +381,81 @@ def quick_add(body: QuickIn, s: Session = Depends(get_session)):
                       auto_ingest=False, auto_publish=body.auto_publish, auto_publish_top=body.auto_publish_top,
                       cta_keyword=body.cta_keyword.strip(),
                       target_accounts=body.accounts), s)
-    video = save(Video(source_id=src.id, external_id=meta.get("id") or (f"file:{local}" if is_file else url),
-                       url=str(local) if is_file else url, title=meta.get("title") or local.stem,
+    video = save(Video(source_id=src.id, external_id=meta.get("id") or
+                       (f"upload:{uuid.uuid4().hex}" if uploaded_path else f"file:{local}" if is_file else url),
+                       url=video_url, title=meta.get("title") or uploaded_title or local.stem,
                        channel=meta.get("channel", ""), thumbnail=meta.get("thumbnail", ""),
                        duration_s=float(meta.get("duration") or 0), view_count=int(meta.get("views") or 0),
+                       file_path=str(uploaded_path) if uploaded_path else "",
+                       width=uploaded_probe.width if uploaded_probe else 0,
+                       height=uploaded_probe.height if uploaded_probe else 0,
+                       fps=uploaded_probe.fps if uploaded_probe else 0,
                        status="queued"), s)
     enqueue("process_video", {"video_id": video.id}, priority=10, dedupe_key=f"process:{video.id}")
     return {"source": _source_out(src, s), "video": _video_out(video, s)}
+
+
+@router.get("/upload-config")
+def upload_config():
+    return {"max_size_bytes": _max_upload_size_bytes(), "extensions": sorted(UPLOAD_VIDEO_EXTS)}
+
+
+@router.post("/quick/upload")
+async def upload_video(file: UploadFile = File(...), options: str = Form(...),
+                       s: Session = Depends(get_session)):
+    """Persist a local video upload and queue it through the normal clipping pipeline."""
+    try:
+        body = QuickIn.model_validate_json(options)
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid upload options") from exc
+    if not body.attest:
+        raise HTTPException(400, "Confirm that you own this video or have permission to clip it")
+    if body.rights_type not in RIGHTS_TYPES:
+        raise HTTPException(400, "Unknown rights type")
+
+    original_name = Path(file.filename or "").name
+    extension = Path(original_name).suffix.lower()
+    if extension not in UPLOAD_VIDEO_EXTS:
+        raise HTTPException(400, "Unsupported video format. Upload an MP4, MOV, MKV, or WEBM file.")
+
+    max_size = _max_upload_size_bytes()
+    if file.size is not None and file.size > max_size:
+        raise HTTPException(413, f"Video exceeds the {max_size // (1024 * 1024)} MB upload limit.")
+
+    upload_dir = config.paths().library / "uploads"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    stored_path = upload_dir / f"{uuid.uuid4().hex}_{_safe_upload_name(original_name, extension)}"
+    temporary_path = stored_path.with_name(f".{stored_path.name}.part")
+    total = 0
+    try:
+        with temporary_path.open("wb") as target:
+            while chunk := await file.read(UPLOAD_CHUNK_SIZE):
+                total += len(chunk)
+                if total > max_size:
+                    raise HTTPException(413, f"Video exceeds the {max_size // (1024 * 1024)} MB upload limit.")
+                target.write(chunk)
+        if total == 0:
+            raise HTTPException(400, "The uploaded video is empty.")
+        temporary_path.replace(stored_path)
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+    finally:
+        await file.close()
+
+    try:
+        uploaded_probe = probe(stored_path)
+    except (RuntimeError, ValueError) as exc:
+        stored_path.unlink(missing_ok=True)
+        raise HTTPException(400, "The uploaded file is not a valid, readable video.") from exc
+    if uploaded_probe.width <= 0 or uploaded_probe.height <= 0 or uploaded_probe.vcodec in ("", "mjpeg", "png"):
+        stored_path.unlink(missing_ok=True)
+        raise HTTPException(400, "The uploaded file does not contain a supported video stream.")
+
+    body.url = str(stored_path)
+    body.credit_text = body.credit_text or Path(original_name).stem
+    return _queue_quick_video(body, s, uploaded_path=stored_path, uploaded_probe=uploaded_probe,
+                              uploaded_title=Path(original_name).stem)
 
 
 # ---------------------------------------------------------------- videos / episodes

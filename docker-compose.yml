@@ -11,6 +11,7 @@ services:
       - "127.0.0.1:3000:3000"          # this computer only; the dashboard isn't meant to be on your network
     environment:
       AUTOSHORTS_LLM_MODEL: qwen3:8b
+      AUTOSHORTS_MAX_UPLOAD_SIZE_MB: ${AUTOSHORTS_MAX_UPLOAD_SIZE_MB:-2048}
       # HF_TOKEN: hf_...               # optional: speaker diarization
     volumes:
       - autoshorts-data:/data          # database, videos, clips, models
